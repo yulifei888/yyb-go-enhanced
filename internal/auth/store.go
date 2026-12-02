@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash VARCHAR(255) NOT NULL,
     role ENUM('admin','user') NOT NULL DEFAULT 'user',
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    login_count BIGINT NOT NULL DEFAULT 0,
     last_login_at DATETIME(6) NULL,
     created_at DATETIME(6) NOT NULL,
     updated_at DATETIME(6) NOT NULL
@@ -48,6 +49,14 @@ CREATE TABLE IF NOT EXISTS auth_settings (
     setting_value VARCHAR(255) NOT NULL,
     updated_at DATETIME(6) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS account_owners (
+    account_id BIGINT NOT NULL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    claimed_at DATETIME(6) NOT NULL,
+    CONSTRAINT fk_account_owners_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_account_owners_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 `
 
 const sqliteSchema = `
@@ -58,6 +67,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin','user')),
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    login_count INTEGER NOT NULL DEFAULT 0,
     last_login_at DATETIME NULL,
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL
@@ -81,6 +91,13 @@ CREATE TABLE IF NOT EXISTS auth_settings (
     setting_value TEXT NOT NULL,
     updated_at DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS account_owners (
+    account_id INTEGER NOT NULL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    claimed_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_owners_user ON account_owners(user_id);
 `
 
 var ErrInvalidCredentials = errors.New("用户名或密码错误")
@@ -96,6 +113,7 @@ type User struct {
 	DisplayName string     `json:"display_name"`
 	Role        string     `json:"role"`
 	Enabled     bool       `json:"enabled"`
+	LoginCount  int64      `json:"login_count"`
 	LastLoginAt *time.Time `json:"last_login_at"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
@@ -112,6 +130,15 @@ type Session struct {
 }
 
 func Open(ctx context.Context, driver, dsn string) (*Store, error) {
+	return open(ctx, driver, dsn, true)
+}
+
+// OpenExisting skips schema initialization for local recovery commands.
+func OpenExisting(ctx context.Context, driver, dsn string) (*Store, error) {
+	return open(ctx, driver, dsn, false)
+}
+
+func open(ctx context.Context, driver, dsn string, migrate bool) (*Store, error) {
 	driver = strings.ToLower(strings.TrimSpace(driver))
 	if driver != "mysql" && driver != "sqlite" {
 		return nil, fmt.Errorf("unsupported auth database driver %q", driver)
@@ -131,6 +158,9 @@ func Open(ctx context.Context, driver, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("connect auth %s: %w", driver, err)
 	}
+	if !migrate {
+		return &Store{db: db, driver: driver}, nil
+	}
 	schema := mysqlSchema
 	if driver == "sqlite" {
 		schema = sqliteSchema
@@ -149,7 +179,42 @@ func Open(ctx context.Context, driver, dsn string) (*Store, error) {
 			return nil, fmt.Errorf("migrate auth %s: %w", driver, err)
 		}
 	}
+	if err := ensureLoginCountColumn(ctx, db, driver); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate auth login count: %w", err)
+	}
 	return &Store{db: db, driver: driver}, nil
+}
+
+func ensureLoginCountColumn(ctx context.Context, db *sql.DB, driver string) error {
+	if driver == "sqlite" {
+		rows, err := db.QueryContext(ctx, "PRAGMA table_info(users)")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid, notNull, primaryKey int
+			var name, columnType string
+			var defaultValue any
+			if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+				return err
+			}
+			if name == "login_count" {
+				return nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		_, err = db.ExecContext(ctx, "ALTER TABLE users ADD COLUMN login_count INTEGER NOT NULL DEFAULT 0")
+		return err
+	}
+	_, err := db.ExecContext(ctx, "ALTER TABLE users ADD COLUMN login_count BIGINT NOT NULL DEFAULT 0")
+	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+		return err
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -250,9 +315,10 @@ func (s *Store) CreateUser(ctx context.Context, username, displayName, password,
 func (s *Store) Authenticate(ctx context.Context, username, password string) (*User, error) {
 	var user User
 	var hash string
-	err := s.db.QueryRowContext(ctx, `SELECT id, username, display_name, password_hash, role, enabled,
+	err := s.db.QueryRowContext(ctx, `SELECT id, username, display_name, password_hash, role, enabled, login_count,
         last_login_at, created_at, updated_at FROM users WHERE username=?`, normalizeUsername(username)).Scan(
 		&user.ID, &user.Username, &user.DisplayName, &hash, &user.Role, &user.Enabled,
+		&user.LoginCount,
 		&user.LastLoginAt, &user.CreatedAt, &user.UpdatedAt,
 	)
 	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
@@ -262,7 +328,8 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (*U
 		return nil, errors.New("账号已停用，请联系管理员")
 	}
 	now := time.Now().UTC()
-	_, _ = s.db.ExecContext(ctx, "UPDATE users SET last_login_at=?, updated_at=? WHERE id=?", now, now, user.ID)
+	_, _ = s.db.ExecContext(ctx, "UPDATE users SET last_login_at=?, login_count=login_count+1, updated_at=? WHERE id=?", now, now, user.ID)
+	user.LoginCount++
 	user.LastLoginAt = &now
 	return &user, nil
 }
@@ -379,7 +446,7 @@ func (s *Store) ChangePassword(ctx context.Context, userID int64, current, next 
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, username, display_name, role, enabled, last_login_at, created_at, updated_at FROM users ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, username, display_name, role, enabled, login_count, last_login_at, created_at, updated_at FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +454,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	var out []User
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.Enabled, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.Enabled, &u.LoginCount, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -397,7 +464,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 
 func (s *Store) GetUser(ctx context.Context, id int64) (*User, error) {
 	var u User
-	err := s.db.QueryRowContext(ctx, `SELECT id, username, display_name, role, enabled, last_login_at, created_at, updated_at FROM users WHERE id=?`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.Enabled, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT id, username, display_name, role, enabled, login_count, last_login_at, created_at, updated_at FROM users WHERE id=?`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.Enabled, &u.LoginCount, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt)
 	return &u, err
 }
 
@@ -439,6 +506,41 @@ func (s *Store) AdminResetPassword(ctx context.Context, id int64, password strin
 	return tx.Commit()
 }
 
+// RecoverAdminPassword is only exposed through the local command line. It must
+// never create a user, promote a member, or re-enable a disabled administrator.
+func (s *Store) RecoverAdminPassword(ctx context.Context, username, password string) error {
+	if err := ValidatePassword(password); err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var id int64
+	if err = tx.QueryRowContext(ctx, "SELECT id FROM users WHERE username=? AND role='admin' AND enabled=TRUE", normalizeUsername(username)).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("未找到该名称的启用管理员；请核对用户名和认证数据库配置")
+		}
+		return err
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE users SET password_hash=?, updated_at=? WHERE id=? AND role='admin' AND enabled=TRUE", string(hash), time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		return errors.New("管理员状态已变化，密码未重置")
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM user_sessions WHERE user_id=?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) DeleteUser(ctx context.Context, actorID, id int64) error {
 	if actorID == id {
 		return errors.New("不能删除当前登录用户")
@@ -452,6 +554,158 @@ func (s *Store) DeleteUser(ctx context.Context, actorID, id int64) error {
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// ClaimAccount binds a YYB account to the user who added it. Existing claims
+// are intentionally immutable so a re-scan cannot silently move an account.
+func (s *Store) ClaimAccount(ctx context.Context, accountID, userID int64) error {
+	now := time.Now().UTC()
+	query := `INSERT INTO account_owners (account_id, user_id, claimed_at) VALUES (?, ?, ?)`
+	if s.driver == "sqlite" {
+		query = `INSERT OR IGNORE INTO account_owners (account_id, user_id, claimed_at) VALUES (?, ?, ?)`
+	}
+	_, err := s.db.ExecContext(ctx, query, accountID, userID, now)
+	if err != nil && s.driver == "mysql" && isDuplicateError(err) {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) AccountOwner(ctx context.Context, accountID int64) (int64, error) {
+	var userID int64
+	err := s.db.QueryRowContext(ctx, "SELECT user_id FROM account_owners WHERE account_id=?", accountID).Scan(&userID)
+	return userID, err
+}
+
+// Remove a known ownership claim before an explicit account merge releases ID.
+func (s *Store) RemoveAccountOwner(ctx context.Context, accountID, expectedUserID int64) error {
+	result, err := s.db.ExecContext(ctx, "DELETE FROM account_owners WHERE account_id=? AND user_id=?", accountID, expectedUserID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) AccountCounts(ctx context.Context) (map[int64]int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT user_id, COUNT(*) FROM account_owners GROUP BY user_id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[int64]int{}
+	for rows.Next() {
+		var userID int64
+		var count int
+		if err := rows.Scan(&userID, &count); err != nil {
+			return nil, err
+		}
+		counts[userID] = count
+	}
+	return counts, rows.Err()
+}
+
+// AccountIDs returns the YYB account IDs owned by a user. Ownership is kept
+// separate from account credentials so the HTTP layer can scope account work
+// to the signed-in user.
+func (s *Store) AccountIDs(ctx context.Context, userID int64) (map[int64]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT account_id FROM account_owners WHERE user_id=?", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make(map[int64]struct{})
+	for rows.Next() {
+		var accountID int64
+		if err := rows.Scan(&accountID); err != nil {
+			return nil, err
+		}
+		ids[accountID] = struct{}{}
+	}
+	return ids, rows.Err()
+}
+
+// RemapAccountIDs updates ownership records after the YYB account database
+// compacts its primary keys. Ownership lives in a separate database, so this
+// operation is intentionally explicit and collision-safe. liveIDs is the full
+// account list before the move, including accounts whose ID does not change.
+func (s *Store) RemapAccountIDs(ctx context.Context, mapping map[int64]int64, liveIDs []int64) error {
+	if len(mapping) == 0 {
+		return nil
+	}
+	live := make(map[int64]bool, len(liveIDs))
+	for _, id := range liveIDs {
+		if id <= 0 {
+			return errors.New("invalid live account ID")
+		}
+		live[id] = true
+	}
+	targets := make(map[int64]bool, len(liveIDs))
+	for oldID, newID := range mapping {
+		if !live[oldID] || newID <= 0 {
+			return errors.New("invalid account ID mapping")
+		}
+	}
+	for oldID := range live {
+		newID, moved := mapping[oldID]
+		if !moved {
+			newID = oldID
+		}
+		if targets[newID] {
+			return errors.New("duplicate account ID mapping target")
+		}
+		targets[newID] = true
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Older account deletion left ownership in this separate database. Such
+	// orphan rows can occupy a destination ID (or a temporary negative ID).
+	// Only remove rows absent from the complete, pre-move account list.
+	rows, err := tx.QueryContext(ctx, "SELECT account_id FROM account_owners")
+	if err != nil {
+		return err
+	}
+	var orphanIDs []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !live[id] {
+			orphanIDs = append(orphanIDs, id)
+		}
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range orphanIDs {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM account_owners WHERE account_id=?", id); err != nil {
+			return err
+		}
+	}
+	for oldID := range mapping {
+		if _, err = tx.ExecContext(ctx, "UPDATE account_owners SET account_id=? WHERE account_id=?", -oldID, oldID); err != nil {
+			return err
+		}
+	}
+	for oldID, newID := range mapping {
+		if _, err = tx.ExecContext(ctx, "UPDATE account_owners SET account_id=? WHERE account_id=?", newID, -oldID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RegistrationEnabled(ctx context.Context) (bool, error) {
